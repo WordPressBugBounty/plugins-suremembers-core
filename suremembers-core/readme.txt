@@ -4,7 +4,7 @@ Tags: membership, content restriction, members only, paywall, access control
 Requires at least: 6.6
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.4.2
+Stable tag: 1.4.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -202,6 +202,9 @@ We take plugin security seriously. Report vulnerabilities through our [Bug Bount
 * [Support](https://suremembers.com/support)
 
 == Changelog ==
+
+= 2026-12-01 - version 1.4.3 =
+* Fix: This update addressed a security bug. Props to VulDB for reporting it responsibly to our team. Please make sure you are using the latest version on your website.
 
 = 2026-11-20 - version 1.4.2 =
 * Improvement: UI improvements.

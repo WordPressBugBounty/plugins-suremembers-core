@@ -13,6 +13,7 @@ use SureMembersCore\Inc\Access;
 use SureMembersCore\Inc\Access_Groups;
 use SureMembersCore\Inc\Restricted;
 use SureMembersCore\Inc\Settings;
+use SureMembersCore\Inc\Template_Redirect;
 use SureMembersCore\Inc\Traits\Get_Instance;
 use SureMembersCore\Inc\Utils;
 
@@ -27,6 +28,13 @@ class Rules_Engine {
 	use Get_Instance;
 
 	/**
+	 * IDs of posts hidden from the current user in this request.
+	 *
+	 * @var array<int, bool>
+	 */
+	private $restricted_post_ids = [];
+
+	/**
 	 * Constructor
 	 *
 	 * @since  0.0.1
@@ -35,7 +43,10 @@ class Rules_Engine {
 		add_action( 'init', [ $this, 'register_suremembers_post_type' ] );
 		add_action( 'wp_ajax_nopriv_suremembers_user_log', [ $this, 'suremembers_user_login' ] );
 		add_action( 'wp_ajax_suremembers_user_logout', [ $this, 'suremembers_user_logout' ] );
-		add_filter( 'posts_results', [ $this, 'search_result' ], 10, 1 );
+		add_filter( 'posts_results', [ $this, 'search_result' ], 10, 2 );
+		add_filter( 'the_posts', [ $this, 'search_result' ], 10, 2 );
+		add_filter( 'get_the_excerpt', [ $this, 'restricted_excerpt' ], 99, 2 );
+		add_filter( 'the_content', [ $this, 'restricted_loop_content' ], 99 );
 		add_action( 'wp_logout', [ $this, 'update_logout_url' ], 1, 1 );
 		add_action( 'register_new_user', [ $this, 'grant_access_group' ] );
 		add_action( 'user_register', [ $this, 'grant_access_group' ] );
@@ -310,12 +321,13 @@ class Rules_Engine {
 	 * Returns filtered posts for search results
 	 *
 	 * @param array<string, mixed> $posts list of posts.
+	 * @param \WP_Query|null       $query the query that returned the posts.
 	 *
 	 * @return array<string, mixed>
 	 *
 	 * @since 1.2.0
 	 */
-	public function search_result( $posts ) {
+	public function search_result( $posts, $query = null ) {
 		if ( function_exists( 'is_user_logged_in' ) ) {
 			// un-restricting everything for site admins.
 			if ( is_user_logged_in() && current_user_can( 'administrator' ) ) {
@@ -323,7 +335,7 @@ class Rules_Engine {
 			}
 		}
 
-		if ( apply_filters( 'suremembers_restrict_post_in_loop', $this->should_restrict_post_in_loop() ) ) {
+		if ( apply_filters( 'suremembers_restrict_post_in_loop', $this->should_restrict_post_in_loop( $query ), $query ) ) {
 			return $this->unrestricted_posts( $posts );
 		}
 
@@ -333,9 +345,17 @@ class Rules_Engine {
 	/**
 	 * Should restrict the post content in loop
 	 *
+	 * @param \WP_Query|null $query the query that returned the posts.
+	 *
 	 * @since 1.5.0
 	 */
-	public function should_restrict_post_in_loop() {
+	public function should_restrict_post_in_loop( $query = null ) {
+		// Feeds, archives and the blog page list full posts, so restricted content must always be hidden there.
+		// Checked on the_posts, because WordPress adds sticky posts to the blog page after posts_results.
+		if ( 'the_posts' === current_filter() ) {
+			return $query instanceof \WP_Query && ! is_admin() && $query->is_main_query() && ( $query->is_feed() || $query->is_archive() || $query->is_home() );
+		}
+
 		$admin_settings = Settings::get_setting( SUREMEMBERS_ADMIN_SETTINGS );
 		if ( ! empty( $admin_settings['enable_search_restriction'] ) && is_search() ) {
 			return true;
@@ -367,6 +387,7 @@ class Rules_Engine {
 				'current_post_id'   => absint( $post->ID ),
 				'current_post_type' => $post->post_type,
 				'current_page_type' => 'is_singular',
+				'match_post_url'    => true,
 			];
 
 			$access_groups = Restricted::by_access_groups( SUREMEMBERS_POST_TYPE, $option );
@@ -375,12 +396,18 @@ class Rules_Engine {
 				continue;
 			}
 
-			$check_user_has_access = Access_Groups::check_if_user_has_access( array_keys( $access_groups[ SUREMEMBERS_POST_TYPE ] ) );
+			// Same order as the single post check: role-based access first, then access group meta.
+			$user_id               = get_current_user_id();
+			$template_redirect     = Template_Redirect::get_instance();
+			$has_role_access       = empty( get_user_meta( $user_id, SUREMEMBERS_USER_META, true ) ) && $template_redirect instanceof Template_Redirect && $template_redirect->provide_access_by_user_role( $user_id, $access_groups );
+			$check_user_has_access = $has_role_access || Access_Groups::check_if_user_has_access( array_keys( $access_groups[ SUREMEMBERS_POST_TYPE ] ) );
 
 			if ( ! $check_user_has_access ) {
 				if ( apply_filters( 'suremembers_show_restricted_post_in_loop', true ) ) {
-					$loop_content       = Settings::get_custom_content_data( 'loop_content' );
-					$post->post_content = ! empty( $loop_content['value'] ) ? sanitize_text_field( $loop_content['value'] ) : $loop_content['default'];
+					// Remember the ID: blocks like core/post-excerpt load the post again by ID, from the unchanged cache.
+					$this->restricted_post_ids[ absint( $post->ID ) ] = true;
+
+					$post->post_content = $this->loop_message();
 					$post->post_excerpt = '';
 
 					$response[] = $post;
@@ -391,6 +418,46 @@ class Rules_Engine {
 		}
 
 		return $response;
+	}
+
+	/**
+	 * Message shown in place of restricted content in lists.
+	 *
+	 * @return string
+	 *
+	 * @since 1.4.3
+	 */
+	private function loop_message() {
+		$loop_content = Settings::get_custom_content_data( 'loop_content' );
+		return ! empty( $loop_content['value'] ) ? sanitize_text_field( $loop_content['value'] ) : $loop_content['default'];
+	}
+
+	/**
+	 * Hides the excerpt of a restricted post when it is loaded by ID.
+	 *
+	 * @param string            $excerpt the post excerpt.
+	 * @param \WP_Post|int|null $post    the post the excerpt belongs to.
+	 *
+	 * @return string
+	 *
+	 * @since 1.4.3
+	 */
+	public function restricted_excerpt( $excerpt, $post = null ) {
+		$post_id = $post instanceof \WP_Post ? $post->ID : absint( $post );
+		return isset( $this->restricted_post_ids[ $post_id ] ) ? $this->loop_message() : $excerpt;
+	}
+
+	/**
+	 * Hides the content of a restricted post when it is loaded by ID.
+	 *
+	 * @param string $content the post content.
+	 *
+	 * @return string
+	 *
+	 * @since 1.4.3
+	 */
+	public function restricted_loop_content( $content ) {
+		return isset( $this->restricted_post_ids[ absint( get_the_ID() ) ] ) ? wpautop( $this->loop_message() ) : $content;
 	}
 
 	/**

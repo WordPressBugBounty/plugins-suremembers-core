@@ -1,5 +1,8 @@
 *** SureMembers Core Changelog ***
 
+= 2026-12-01 - version 1.4.3 =
+* Fix: This update addressed a security bug. Props to VulDB for reporting it responsibly to our team. Please make sure you are using the latest version on your website.
+
 = 2026-11-20 - version 1.4.2 =
 * Improvement: UI improvements.
 

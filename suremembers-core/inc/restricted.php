@@ -148,6 +148,12 @@ class Restricted {
 		}
 
 		$restricted_url = self::get_rules_by_url_restriction( $post_id, $exclude_query );
+
+		// Lists show many posts on one URL, so each post is also checked against its own URL.
+		if ( ! empty( $option['match_post_url'] ) && $current_post_id ) {
+			$restricted_url = array_merge( $restricted_url, self::get_rules_by_url_restriction( $current_post_id, $exclude_query ) );
+		}
+
 		if ( ! empty( $restricted_url ) ) {
 			$posts = array_merge( $restricted_url, $posts );
 		}
