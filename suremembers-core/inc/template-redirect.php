@@ -236,7 +236,8 @@ class Template_Redirect {
 					wp_redirect( $redirect_url ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect
 					exit;
 				}
-				$post->post_content = '<p>' . esc_html__( 'This content is restricted', 'suremembers-core' ) . '</p>';
+				$post->post_content                   = '<p>' . esc_html__( 'This content is restricted', 'suremembers-core' ) . '</p>';
+				$post->suremembers_content_restricted = 1;
 				add_filter( 'comments_open', '__return_false' );
 				add_filter( 'get_comments_number', '__return_false' );
 				break;
@@ -312,6 +313,7 @@ class Template_Redirect {
 				} else {
 					$post->post_content = '<p>' . esc_html__( 'This content is restricted', 'suremembers-core' ) . '</p>';
 				}
+				$post->suremembers_content_restricted = 1;
 				add_filter( 'comments_open', '__return_false' );
 				add_filter( 'get_comments_number', '__return_false' );
 				break;

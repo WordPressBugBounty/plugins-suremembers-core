@@ -487,6 +487,8 @@ class Access_Groups {
 	/**
 	 * Get Access Groups by Download ID.
 	 *
+	 * Only groups whose downloads list contains this exact attachment ID are returned.
+	 *
 	 * @param int $download_id Download ID to get access groups.
 	 *
 	 * @return array<string, mixed> Array of Access Groups matching the Download ID.
@@ -496,18 +498,35 @@ class Access_Groups {
 	public static function by_download_id( $download_id ) {
 		global $wpdb;
 
+		$download_id = absint( $download_id );
+		if ( ! $download_id ) {
+			return [];
+		}
+
 		$access_groups = [];
-		$meta_value    = '%' . $download_id . '%';
+		$meta_value    = '%' . $wpdb->esc_like( (string) $download_id ) . '%';
 		$meta_key      = SUREMEMBERS_ACCESS_GROUP_DOWNLOADS;
 
+		// The LIKE query only narrows the candidates; the exact match is checked below.
 		$results = wp_cache_get( 'suremembers_access_groups_by_download_id_' . $download_id );
 		if ( $results === false ) {
 			$results = $wpdb->get_results( $wpdb->prepare( "SELECT p.ID FROM {$wpdb->prefix}postmeta as pm INNER JOIN {$wpdb->prefix}posts as p ON pm.post_id = p.ID WHERE pm.meta_key = %s AND pm.meta_value LIKE %s", $meta_key, $meta_value ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 			wp_cache_set( 'suremembers_access_groups_by_download_id_' . $download_id, $results );
 		}
 
-		if ( ! empty( $results ) ) {
-			$access_groups = array_column( $results, 'ID' );
+		if ( empty( $results ) || ! is_array( $results ) ) {
+			return $access_groups;
+		}
+
+		// Read each candidate's list again so a cached candidate set is filtered too.
+		foreach ( array_column( $results, 'ID' ) as $access_group_id ) {
+			$downloads = get_post_meta( absint( $access_group_id ), $meta_key, true );
+			if ( ! is_string( $downloads ) && ! is_array( $downloads ) ) {
+				continue;
+			}
+			if ( in_array( $download_id, wp_parse_id_list( $downloads ), true ) ) {
+				$access_groups[] = $access_group_id;
+			}
 		}
 
 		return $access_groups;

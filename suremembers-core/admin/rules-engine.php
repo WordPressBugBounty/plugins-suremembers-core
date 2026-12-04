@@ -28,11 +28,25 @@ class Rules_Engine {
 	use Get_Instance;
 
 	/**
-	 * IDs of posts hidden from the current user in this request.
+	 * Text that the Latest Posts block prints for a locked post.
 	 *
-	 * @var array<int, bool>
+	 * @var string
 	 */
-	private $restricted_post_ids = [];
+	const LATEST_POSTS_LOCKED_TEXT = 'This content is password protected.';
+
+	/**
+	 * Read access answers for this request, keyed by "user ID:post ID".
+	 *
+	 * @var array<string, bool>
+	 */
+	private $read_access = [];
+
+	/**
+	 * How many Latest Posts blocks are rendering right now (they can be nested).
+	 *
+	 * @var int
+	 */
+	private $latest_posts_depth = 0;
 
 	/**
 	 * Constructor
@@ -45,8 +59,28 @@ class Rules_Engine {
 		add_action( 'wp_ajax_suremembers_user_logout', [ $this, 'suremembers_user_logout' ] );
 		add_filter( 'posts_results', [ $this, 'search_result' ], 10, 2 );
 		add_filter( 'the_posts', [ $this, 'search_result' ], 10, 2 );
+
+		// Memberships and roles can change during a request (e.g. checkout), so forget the saved answers then.
+		$access_change_hooks = [
+			'suremembers_user_access_group_granted',
+			'suremembers_user_access_group_revoked',
+			'suremembers_user_access_group_removed',
+			'set_user_role',
+			'add_user_role',
+			'remove_user_role',
+		];
+
+		foreach ( $access_change_hooks as $hook ) {
+			add_action( $hook, [ $this, 'reset_read_access' ] );
+		}
+
+		// Every query and block that shows content or excerpts goes through these filters.
 		add_filter( 'get_the_excerpt', [ $this, 'restricted_excerpt' ], 99, 2 );
 		add_filter( 'the_content', [ $this, 'restricted_loop_content' ], 99 );
+
+		// Latest Posts "Full post" reads the raw content and skips the_content, so lock it while that block renders.
+		add_filter( 'pre_render_block', [ $this, 'lock_latest_posts' ], PHP_INT_MAX, 2 );
+		add_filter( 'render_block_core/latest-posts', [ $this, 'unlock_latest_posts' ] );
 		add_action( 'wp_logout', [ $this, 'update_logout_url' ], 1, 1 );
 		add_action( 'register_new_user', [ $this, 'grant_access_group' ] );
 		add_action( 'user_register', [ $this, 'grant_access_group' ] );
@@ -380,44 +414,235 @@ class Rules_Engine {
 		$response = [];
 
 		foreach ( $posts as $post ) {
-			$option = [
-				'include'           => SUREMEMBERS_PLAN_INCLUDE,
-				'exclusion'         => SUREMEMBERS_PLAN_EXCLUDE,
-				'priority'          => SUREMEMBERS_PLAN_PRIORITY,
-				'current_post_id'   => absint( $post->ID ),
-				'current_post_type' => $post->post_type,
-				'current_page_type' => 'is_singular',
-				'match_post_url'    => true,
-			];
-
-			$access_groups = Restricted::by_access_groups( SUREMEMBERS_POST_TYPE, $option );
-			if ( empty( $access_groups ) || empty( $access_groups[ SUREMEMBERS_POST_TYPE ] ) ) {
+			if ( $this->has_read_access( $post ) ) {
 				$response[] = $post;
 				continue;
 			}
 
-			// Same order as the single post check: role-based access first, then access group meta.
-			$user_id               = get_current_user_id();
-			$template_redirect     = Template_Redirect::get_instance();
-			$has_role_access       = empty( get_user_meta( $user_id, SUREMEMBERS_USER_META, true ) ) && $template_redirect instanceof Template_Redirect && $template_redirect->provide_access_by_user_role( $user_id, $access_groups );
-			$check_user_has_access = $has_role_access || Access_Groups::check_if_user_has_access( array_keys( $access_groups[ SUREMEMBERS_POST_TYPE ] ) );
+			if ( apply_filters( 'suremembers_show_restricted_post_in_loop', true ) ) {
+				$post->post_content = $this->loop_message();
+				$post->post_excerpt = '';
 
-			if ( ! $check_user_has_access ) {
-				if ( apply_filters( 'suremembers_show_restricted_post_in_loop', true ) ) {
-					// Remember the ID: blocks like core/post-excerpt load the post again by ID, from the unchanged cache.
-					$this->restricted_post_ids[ absint( $post->ID ) ] = true;
-
-					$post->post_content = $this->loop_message();
-					$post->post_excerpt = '';
-
-					$response[] = $post;
-				}
-			} else {
 				$response[] = $post;
 			}
 		}
 
 		return $response;
+	}
+
+	/**
+	 * Whether the current user may read a post's content under its memberships.
+	 *
+	 * @param \WP_Post $post the post to check.
+	 *
+	 * @return bool
+	 *
+	 * @since 1.4.4
+	 */
+	private function has_read_access( $post ) {
+		$user_id   = get_current_user_id();
+		$cache_key = $user_id . ':' . $post->ID;
+
+		if ( isset( $this->read_access[ $cache_key ] ) ) {
+			return $this->read_access[ $cache_key ];
+		}
+
+		// Without published memberships nothing is restricted, so skip the membership queries.
+		if ( empty( wp_count_posts( SUREMEMBERS_POST_TYPE )->publish ) ) {
+			return true;
+		}
+
+		$option = [
+			'include'           => SUREMEMBERS_PLAN_INCLUDE,
+			'exclusion'         => SUREMEMBERS_PLAN_EXCLUDE,
+			'priority'          => SUREMEMBERS_PLAN_PRIORITY,
+			'current_post_id'   => absint( $post->ID ),
+			'current_post_type' => $post->post_type,
+			'current_page_type' => 'is_singular',
+			'match_post_url'    => true,
+		];
+
+		$access_groups = Restricted::by_access_groups( SUREMEMBERS_POST_TYPE, $option );
+		$can_read      = true;
+
+		if ( ! empty( $access_groups[ SUREMEMBERS_POST_TYPE ] ) ) {
+			// Same order as the single post check: role-based access first, then access group meta.
+			$template_redirect = Template_Redirect::get_instance();
+			$has_role_access   = empty( get_user_meta( $user_id, SUREMEMBERS_USER_META, true ) ) && $template_redirect instanceof Template_Redirect && $template_redirect->provide_access_by_user_role( $user_id, $access_groups );
+
+			// Memberships that ran out give no access, even before the expiry job revokes them (read-only, no revoke here).
+			// Role-based access has no drip. Membership access waits for the drip date, the same as on the single post.
+			$has_member_access = Access_Groups::check_user_has_post_access( $post->ID, $access_groups ) && ! $this->is_dripping( $post, $access_groups[ SUREMEMBERS_POST_TYPE ], $user_id );
+
+			$can_read = $has_role_access || $has_member_access;
+		}
+
+		$this->read_access[ $cache_key ] = $can_read;
+
+		return $can_read;
+	}
+
+	/**
+	 * Whether the current member still waits for a post's drip date (premium plugin feature).
+	 *
+	 * The first active membership decides, the same as on the single post.
+	 *
+	 * @param \WP_Post                 $post    the post to check.
+	 * @param array<int|string, mixed> $groups  the memberships that restrict the post, by ID.
+	 * @param int                      $user_id the current user.
+	 *
+	 * @return bool
+	 *
+	 * @since 1.4.4
+	 */
+	private function is_dripping( $post, $groups, $user_id ) {
+		// The premium plugin replaces this class with its own, which knows the drip rules. SureMembers Core alone has no drip.
+		$drip_check = [ '\SureMembers\Inc\Access_Groups', 'check_is_post_is_dripping' ];
+
+		if ( ! is_callable( $drip_check ) ) {
+			return false;
+		}
+
+		$user_groups = get_user_meta( $user_id, SUREMEMBERS_USER_META, true );
+
+		foreach ( array_intersect( array_keys( $groups ), is_array( $user_groups ) ? $user_groups : [] ) as $group_id ) {
+			$group_id = (int) $group_id;
+
+			// Expired memberships are skipped here, so the premium check below never revokes one (lists stay read-only).
+			if ( ! Access_Groups::check_plan_active( $user_id, $group_id ) || Access_Groups::is_expired( $group_id, $user_id ) ) {
+				continue;
+			}
+
+			$drip        = call_user_func( $drip_check, $post->ID, [ SUREMEMBERS_POST_TYPE => [ $group_id => $groups[ $group_id ] ] ], $user_id );
+			$is_dripping = is_array( $drip ) && ! empty( $drip['status'] );
+
+			/**
+			 * Filters whether a member still waits for a post's drip date, for content shown in lists.
+			 *
+			 * @param bool     $is_dripping whether the drip date has not come yet.
+			 * @param \WP_Post $post        the post being checked.
+			 * @param int      $group_id    the membership that gives the member access.
+			 * @param int      $user_id     the member.
+			 *
+			 * @since 1.4.4
+			 */
+			return (bool) apply_filters( 'suremembers_is_post_dripping', $is_dripping, $post, $group_id, $user_id );
+		}
+
+		return false;
+	}
+
+	/**
+	 * Forgets the saved read access answers, after the user or their memberships change.
+	 *
+	 * @return void
+	 *
+	 * @since 1.4.4
+	 */
+	public function reset_read_access() {
+		$this->read_access = [];
+	}
+
+	/**
+	 * Whether a post's content must be hidden from the current visitor.
+	 *
+	 * @param \WP_Post|int|null $post the post to check, the global post when empty.
+	 *
+	 * @return bool
+	 *
+	 * @since 1.4.4
+	 */
+	public function is_post_locked( $post = null ) {
+		$post = get_post( $post );
+
+		if ( ! $post instanceof \WP_Post ) {
+			return false;
+		}
+
+		// Admins see everything. wp-admin screens, cron jobs and WP-CLI are not a visitor viewing the site,
+		// e.g. scheduled emails that already check each recipient's access.
+		if ( current_user_can( 'administrator' ) || ( is_admin() && ! wp_doing_ajax() ) || wp_doing_cron() || ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+			return false;
+		}
+
+		return ! $this->has_read_access( $post );
+	}
+
+	/**
+	 * Locks restricted posts through the core password gate while a Latest Posts block renders.
+	 *
+	 * The gate is scoped to this block, so other code that asks post_password_required() is not changed.
+	 *
+	 * @param string|null          $pre_render   the pre-rendered content, null to render normally.
+	 * @param array<string, mixed> $parsed_block the block being rendered.
+	 *
+	 * @return string|null
+	 *
+	 * @since 1.4.4
+	 */
+	public function lock_latest_posts( $pre_render, $parsed_block ) {
+		if ( null !== $pre_render || ( $parsed_block['blockName'] ?? '' ) !== 'core/latest-posts' ) {
+			return $pre_render;
+		}
+
+		if ( 0 === $this->latest_posts_depth++ ) {
+			add_filter( 'post_password_required', [ $this, 'lock_restricted_post' ], 10, 2 );
+			add_filter( 'gettext_default', [ $this, 'latest_posts_locked_text' ], 10, 2 );
+		}
+
+		return $pre_render;
+	}
+
+	/**
+	 * Removes the Latest Posts lock once the block has rendered.
+	 *
+	 * @param string $block_content the rendered block.
+	 *
+	 * @return string
+	 *
+	 * @since 1.4.4
+	 */
+	public function unlock_latest_posts( $block_content ) {
+		if ( $this->latest_posts_depth > 0 && 0 === --$this->latest_posts_depth ) {
+			remove_filter( 'post_password_required', [ $this, 'lock_restricted_post' ], 10 );
+			remove_filter( 'gettext_default', [ $this, 'latest_posts_locked_text' ], 10 );
+		}
+
+		return $block_content;
+	}
+
+	/**
+	 * Marks a restricted post as locked for the core password gate.
+	 *
+	 * @param bool              $required whether the post already needs a password.
+	 * @param \WP_Post|int|null $post     the post being checked.
+	 *
+	 * @return bool
+	 *
+	 * @since 1.4.4
+	 */
+	public function lock_restricted_post( $required, $post = null ) {
+		return $required || $this->is_post_locked( $post );
+	}
+
+	/**
+	 * Shows the loop message instead of the Latest Posts "password protected" text for restricted posts.
+	 *
+	 * @param string $translation the translated text.
+	 * @param string $text        the original text.
+	 *
+	 * @return string
+	 *
+	 * @since 1.4.4
+	 */
+	public function latest_posts_locked_text( $translation, $text ) {
+		if ( self::LATEST_POSTS_LOCKED_TEXT !== $text ) {
+			return $translation;
+		}
+
+		// Real password-protected posts keep the core text.
+		$post = get_post();
+		return $post instanceof \WP_Post && '' === $post->post_password && $this->is_post_locked( $post ) ? $this->loop_message() : $translation;
 	}
 
 	/**
@@ -433,7 +658,7 @@ class Rules_Engine {
 	}
 
 	/**
-	 * Hides the excerpt of a restricted post when it is loaded by ID.
+	 * Hides the excerpt of a restricted post, wherever it is loaded.
 	 *
 	 * @param string            $excerpt the post excerpt.
 	 * @param \WP_Post|int|null $post    the post the excerpt belongs to.
@@ -443,12 +668,11 @@ class Rules_Engine {
 	 * @since 1.4.3
 	 */
 	public function restricted_excerpt( $excerpt, $post = null ) {
-		$post_id = $post instanceof \WP_Post ? $post->ID : absint( $post );
-		return isset( $this->restricted_post_ids[ $post_id ] ) ? $this->loop_message() : $excerpt;
+		return $this->is_post_locked( $post ) ? $this->loop_message() : $excerpt;
 	}
 
 	/**
-	 * Hides the content of a restricted post when it is loaded by ID.
+	 * Hides the content of a restricted post, also when a builder or theme filters the raw content directly.
 	 *
 	 * @param string $content the post content.
 	 *
@@ -457,7 +681,15 @@ class Rules_Engine {
 	 * @since 1.4.3
 	 */
 	public function restricted_loop_content( $content ) {
-		return isset( $this->restricted_post_ids[ absint( get_the_ID() ) ] ) ? wpautop( $this->loop_message() ) : $content;
+		$post = get_post();
+
+		// The single post view already swapped this post's content for the membership message.
+		// Only the flag set on this post object counts: WP_Post would also read it from post meta (a custom field).
+		if ( $post instanceof \WP_Post && property_exists( $post, 'suremembers_content_restricted' ) && ! empty( $post->suremembers_content_restricted ) ) {
+			return $content;
+		}
+
+		return $this->is_post_locked( $post ) ? wpautop( $this->loop_message() ) : $content;
 	}
 
 	/**
